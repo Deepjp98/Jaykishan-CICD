@@ -1,0 +1,36 @@
+# Flavors: DEV / UAT / PROD
+
+All environment config lives in three env files at the project root, the single source of truth for Dart, Android and iOS:
+
+| File | Flavor | Android applicationId | iOS bundle id |
+|---|---|---|---|
+| `.env.dev` | dev | `com.example.jaykishan_cicd.dev` | `com.example.jaykishanCicd.dev` |
+| `.env.uat` | uat | `com.example.jaykishan_cicd.uat` | `com.example.jaykishanCicd.uat` |
+| `.env.prod` | prod | `com.example.jaykishan_cicd` | `com.example.jaykishanCicd` |
+
+Keys: `FLAVOR`, `APP_NAME`, `ANDROID_APPLICATION_ID`, `IOS_BUNDLE_ID`, `BASE_URL`, `ENABLE_LOGGING`.
+These files are committed, so keep **non-secret values only**. Secrets go in CI secrets or `--dart-define`.
+
+## Run / build
+
+```sh
+flutter run --flavor dev  --dart-define-from-file=.env.dev
+flutter run --flavor uat  --dart-define-from-file=.env.uat
+flutter build apk --release --flavor prod --dart-define-from-file=.env.prod
+flutter build ipa --release --flavor prod --dart-define-from-file=.env.prod
+```
+
+Always pass both `--flavor X` and `--dart-define-from-file=.env.X`. `--flavor` selects native identity (app id, name); the define file supplies Dart values.
+
+## How each layer reads the env files
+
+- **Dart**: `lib/config/app_config.dart` (`AppConfig.flavor`, `.baseUrl`, ...) reads the dart-defines.
+- **Android**: `android/app/build.gradle.kts` defines `dev`/`uat`/`prod` product flavors and reads `.env.<flavor>` for `applicationId` and the launcher label.
+- **iOS**: `ios/Flutter/{Debug,Release,Profile}-<flavor>.xcconfig` and schemes `dev`/`uat`/`prod` are **generated** from the env files. After editing an `.env.*` file, run `ruby tool/ios_setup_flavors.rb` and commit the result.
+
+## Adding a value
+Add the key to all three env files, then read it with `String.fromEnvironment('KEY')` (or in gradle via `loadEnv`).
+Adding a new flavor means updating the list in `build.gradle.kts` and `tool/ios_setup_flavors.rb`.
+
+## CI
+Release workflows (`android-release.yml`, `ios-release.yml`) build the **prod** flavor from `.env.prod`. The `ANDROID_APPLICATION_ID` / `IOS_BUNDLE_ID` repo variables must match `.env.prod`. The old `*_FLAVOR` and `*_DART_DEFINES` variables are no longer used.
