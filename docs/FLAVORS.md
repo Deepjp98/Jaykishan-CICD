@@ -33,4 +33,5 @@ Add the key to all three env files, then read it with `String.fromEnvironment('K
 Adding a new flavor means updating the list in `build.gradle.kts` and `tool/ios_setup_flavors.rb`.
 
 ## CI
-Release workflows (`android-release.yml`, `ios-release.yml`) build the **prod** flavor from `.env.prod`. The `ANDROID_APPLICATION_ID` / `IOS_BUNDLE_ID` repo variables must match `.env.prod`. The old `*_FLAVOR` and `*_DART_DEFINES` variables are no longer used.
+Branch → flavor: `develop` → dev, `uat` → uat, `release-android` / `release` → prod (Android / iOS). Manual runs can build any flavor. `ci.yml` runs analyze, tests and env/iOS-sync checks on every PR. Details: [ANDROID_CICD.md](ANDROID_CICD.md), [IOS_CICD.md](IOS_CICD.md).
+Bundle/application IDs come straight from `.env.<flavor>`; no repo variables are needed for them.

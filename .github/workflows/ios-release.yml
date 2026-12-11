@@ -1,0 +1,309 @@
+name: iOS Build
+
+# Flavor + mode are derived from the trigger (see docs/IOS_CICD.md):
+#   push develop -> dev | push uat -> uat | push release -> prod | manual run -> any flavor
+# Modes
+#   validate : unsigned compile check on a macOS runner. No IPA.
+#   signed   : App Store-signed IPA for the flavor. Needs the signing credentials.
+# Pushes run `signed` only once the repo variable IOS_SIGNING_ENABLED is "true" (set it
+# after adding the Apple credentials). Until then pushes run `validate`. From then on a
+# push with missing credentials FAILS; it never silently falls back.
+
+on:
+  push:
+    branches: [develop, uat, release]
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: "Flavor to build (config from .env.<flavor>)"
+        type: choice
+        options: [dev, uat, prod]
+        default: dev
+      mode:
+        description: "validate = unsigned compile check (no IPA) | signed = App Store-signed IPA"
+        type: choice
+        options: [validate, signed]
+        default: validate
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}-${{ inputs.flavor }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: "3.44.2"
+  XCODE_VERSION: "26.2"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      flavor: ${{ steps.pick.outputs.flavor }}
+      mode: ${{ steps.pick.outputs.mode }}
+    steps:
+      - id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+          IN_FLAVOR: ${{ inputs.flavor }}
+          IN_MODE: ${{ inputs.mode }}
+          SIGNING_ENABLED: ${{ vars.IOS_SIGNING_ENABLED }}
+        run: |
+          if [[ "$EVENT" == "push" ]]; then
+            case "$BRANCH" in
+              develop) flavor=dev ;;
+              uat) flavor=uat ;;
+              release) flavor=prod ;;
+              *) echo "::error::No flavor mapped to branch $BRANCH"; exit 1 ;;
+            esac
+            if [[ "$SIGNING_ENABLED" == "true" ]]; then mode=signed; else mode=validate; fi
+          else
+            flavor=$IN_FLAVOR; mode=$IN_MODE
+          fi
+          echo "flavor=$flavor" >> "$GITHUB_OUTPUT"; echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Flavor: $flavor | Mode: $mode" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$EVENT" == "push" && "$mode" == "validate" ]]; then
+            echo "::notice::IOS_SIGNING_ENABLED is not 'true': running unsigned validation only."
+          fi
+
+  ios:
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: ${{ needs.prepare.outputs.flavor }}
+    env:
+      FLAVOR: ${{ needs.prepare.outputs.flavor }}
+      MODE: ${{ needs.prepare.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          xcodebuild -version
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Read version from pubspec.yaml
+        id: version
+        run: |
+          full=$(sed -nE 's/^version:[[:space:]]*([^[:space:]#]+).*/\1/p' pubspec.yaml | head -1)
+          name=${full%%+*}
+          number=${full##*+}
+          if [[ -z "$full" || "$full" != *+* || -z "$name" || -z "$number" ]]; then
+            echo "::error::pubspec.yaml 'version:' must look like 1.2.3+45 (found '$full')"; exit 1
+          fi
+          [[ -f ".env.$FLAVOR" ]] || { echo "::error::Missing .env.$FLAVOR"; exit 1; }
+          bundle=$(sed -nE 's/^IOS_BUNDLE_ID=(.*)$/\1/p' ".env.$FLAVOR" | head -1)
+          [[ -n "$bundle" ]] || { echo "::error::IOS_BUNDLE_ID missing in .env.$FLAVOR"; exit 1; }
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "bundle_id=$bundle" >> "$GITHUB_OUTPUT"
+          echo "Version: $name  Build: $number  Flavor: $FLAVOR  Bundle: $bundle  Mode: $MODE"
+
+      - name: Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze and test
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: CocoaPods dependencies (only if the project uses them)
+        run: |
+          if [[ -f ios/Podfile ]]; then
+            (cd ios && pod install)
+          else
+            echo "No ios/Podfile: no CocoaPods plugins, using Swift Package Manager only."
+          fi
+
+      # ── Project checks (both modes) ──────────────────────────────────────
+      - name: Inspect Xcode project
+        id: project
+        run: |
+          cd ios
+          xcodebuild -list -project Runner.xcodeproj
+          bundle_id=$(xcodebuild -project Runner.xcodeproj -scheme "$FLAVOR" -configuration "Release-$FLAVOR" -showBuildSettings 2>/dev/null \
+            | sed -nE 's/^[[:space:]]*PRODUCT_BUNDLE_IDENTIFIER = (.*)$/\1/p' | head -1)
+          [[ -n "$bundle_id" ]] || { echo "::error::Could not read PRODUCT_BUNDLE_IDENTIFIER"; exit 1; }
+          schemes=$(xcodebuild -list -project Runner.xcodeproj -json | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["project"]["schemes"]))')
+          echo "bundle_id=$bundle_id" >> "$GITHUB_OUTPUT"
+          echo "schemes=$schemes" >> "$GITHUB_OUTPUT"
+          echo "Project bundle id: $bundle_id | schemes: $schemes"
+
+      # ── Credentials gate ─────────────────────────────────────────────────
+      - name: Check signing credentials
+        id: creds
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_KEYCHAIN_PASSWORD: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+          IOS_TEAM_ID: ${{ vars.IOS_TEAM_ID }}
+          IOS_BUNDLE_ID: ${{ steps.version.outputs.bundle_id }}
+          IOS_PROVISIONING_PROFILE_NAME: ${{ vars.IOS_PROVISIONING_PROFILE_NAME }}
+        run: |
+          missing=()
+          for n in IOS_CERTIFICATE_BASE64 IOS_CERTIFICATE_PASSWORD IOS_PROVISIONING_PROFILE_BASE64 IOS_KEYCHAIN_PASSWORD; do
+            [[ -n "${!n}" ]] || missing+=("secret:$n")
+          done
+          for n in IOS_TEAM_ID IOS_PROVISIONING_PROFILE_NAME; do
+            [[ -n "${!n}" ]] || missing+=("variable:$n")
+          done
+          if (( ${#missing[@]} == 0 )); then
+            echo "ready=true" >> "$GITHUB_OUTPUT"; echo "All signing credentials present."; exit 0
+          fi
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          msg="Missing: ${missing[*]}"
+          {
+            echo "### iOS signing credentials missing"
+            printf -- '- `%s`\n' "${missing[@]}"
+            echo; echo "See **Pending Client Apple Developer Credentials** in docs/IOS_CICD.md."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$MODE" == "signed" ]]; then
+            echo "::error::Signed release cannot run. $msg"; exit 1
+          fi
+          echo "::notice::Validate mode: $msg (not needed for validation)"
+
+      # ── Validate mode: no signing, no IPA ────────────────────────────────
+      - name: Build without signing (validation only)
+        if: env.MODE == 'validate'
+        run: |
+          args=(--release --no-codesign --build-name "${{ steps.version.outputs.name }}" --build-number "${{ steps.version.outputs.number }}")
+          args+=(--flavor "$FLAVOR" --dart-define-from-file=".env.$FLAVOR")
+          flutter build ios "${args[@]}"
+          echo "### Validation passed" >> "$GITHUB_STEP_SUMMARY"
+          echo "Unsigned compile check only. This is **not** an App Store IPA and no artifact is uploaded." >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Signed mode ──────────────────────────────────────────────────────
+      - name: Verify flavor configuration
+        if: env.MODE == 'signed'
+        env:
+          IOS_BUNDLE_ID: ${{ steps.version.outputs.bundle_id }}
+          PROJECT_BUNDLE_ID: ${{ steps.project.outputs.bundle_id }}
+          SCHEMES: ${{ steps.project.outputs.schemes }}
+        run: |
+          # The workflow never rewrites the bundle id; the project must already match .env.$FLAVOR.
+          if [[ "$PROJECT_BUNDLE_ID" != "$IOS_BUNDLE_ID" ]]; then
+            echo "::error::Project bundle id '$PROJECT_BUNDLE_ID' != .env.$FLAVOR bundle id '$IOS_BUNDLE_ID'. Refusing to sign."; exit 1
+          fi
+          if [[ ",$SCHEMES," != *",$FLAVOR,"* ]]; then
+            echo "::error::Scheme '$FLAVOR' not found ($SCHEMES). Run: ruby tool/ios_setup_flavors.rb"; exit 1
+          fi
+          echo "Flavor check OK: bundle=$IOS_BUNDLE_ID flavor=$FLAVOR"
+
+      - name: Install signing certificate and provisioning profile
+        if: env.MODE == 'signed'
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_KEYCHAIN_PASSWORD: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+          IOS_TEAM_ID: ${{ vars.IOS_TEAM_ID }}
+          IOS_BUNDLE_ID: ${{ steps.version.outputs.bundle_id }}
+          IOS_PROVISIONING_PROFILE_NAME: ${{ vars.IOS_PROVISIONING_PROFILE_NAME }}
+        run: |
+          set -euo pipefail
+          sign_dir="$RUNNER_TEMP/ios-signing"; mkdir -p "$sign_dir"
+          keychain="$sign_dir/build.keychain-db"
+          echo "IOS_SIGN_DIR=$sign_dir" >> "$GITHUB_ENV"
+          echo "IOS_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+          printf '%s' "$IOS_CERTIFICATE_BASE64" | base64 --decode > "$sign_dir/cert.p12"
+          printf '%s' "$IOS_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$sign_dir/profile.mobileprovision"
+
+          # Profile must match the configured team, name and bundle id.
+          security cms -D -i "$sign_dir/profile.mobileprovision" > "$sign_dir/profile.plist"
+          pb() { /usr/libexec/PlistBuddy -c "Print :$1" "$sign_dir/profile.plist"; }
+          [[ "$(pb Name)" == "$IOS_PROVISIONING_PROFILE_NAME" ]] || { echo "::error::Profile name '$(pb Name)' != IOS_PROVISIONING_PROFILE_NAME"; exit 1; }
+          [[ "$(pb TeamIdentifier:0)" == "$IOS_TEAM_ID" ]] || { echo "::error::Profile team '$(pb TeamIdentifier:0)' != IOS_TEAM_ID"; exit 1; }
+          [[ "$(pb Entitlements:application-identifier)" == "$IOS_TEAM_ID.$IOS_BUNDLE_ID" ]] || { echo "::error::Profile app id does not match IOS_TEAM_ID + bundle id in .env.$FLAVOR"; exit 1; }
+          if /usr/libexec/PlistBuddy -c "Print :ProvisionedDevices" "$sign_dir/profile.plist" >/dev/null 2>&1; then
+            echo "::error::Profile is a development/ad-hoc profile, not App Store distribution."; exit 1
+          fi
+          exp=$(date -j -f "%a %b %d %T %Z %Y" "$(pb ExpirationDate)" +%s 2>/dev/null || echo 0)
+          (( exp == 0 || exp > $(date +%s) )) || { echo "::error::Provisioning profile has expired."; exit 1; }
+          uuid=$(pb UUID)
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$sign_dir/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$uuid.mobileprovision"
+          echo "IOS_PROFILE_PATH=$HOME/Library/MobileDevice/Provisioning Profiles/$uuid.mobileprovision" >> "$GITHUB_ENV"
+
+          # Temporary keychain
+          security create-keychain -p "$IOS_KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$IOS_KEYCHAIN_PASSWORD" "$keychain"
+          security import "$sign_dir/cert.p12" -P "$IOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$IOS_KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$keychain" | grep -q "Apple Distribution" \
+            || { echo "::error::No 'Apple Distribution' identity in the P12 (Apple Development/iOS Distribution certs are not valid here)."; exit 1; }
+          echo "Certificate and profile installed."
+
+      - name: Configure manual signing and ExportOptions
+        if: env.MODE == 'signed'
+        env:
+          IOS_TEAM_ID: ${{ vars.IOS_TEAM_ID }}
+          IOS_BUNDLE_ID: ${{ steps.version.outputs.bundle_id }}
+          IOS_PROVISIONING_PROFILE_NAME: ${{ vars.IOS_PROVISIONING_PROFILE_NAME }}
+        run: |
+          set -euo pipefail
+          ruby .github/scripts/ios_configure_signing.rb "$IOS_TEAM_ID" "$IOS_PROVISIONING_PROFILE_NAME" "Release-$FLAVOR"
+          export_plist="$IOS_SIGN_DIR/ExportOptions.plist"
+          sed -e "s|__IOS_TEAM_ID__|$IOS_TEAM_ID|g" \
+              -e "s|__IOS_BUNDLE_ID__|$IOS_BUNDLE_ID|g" \
+              -e "s|__IOS_PROVISIONING_PROFILE_NAME__|$IOS_PROVISIONING_PROFILE_NAME|g" \
+              ios/ExportOptions.plist.template > "$export_plist"
+          plutil -lint "$export_plist"
+          echo "EXPORT_PLIST=$export_plist" >> "$GITHUB_ENV"
+
+      - name: Build App Store IPA
+        if: env.MODE == 'signed'
+        run: |
+          args=(--release --build-name "${{ steps.version.outputs.name }}" --build-number "${{ steps.version.outputs.number }}" --export-options-plist "$EXPORT_PLIST")
+          args+=(--flavor "$FLAVOR" --dart-define-from-file=".env.$FLAVOR")
+          flutter build ipa "${args[@]}"
+
+      - name: Verify IPA
+        if: env.MODE == 'signed'
+        env:
+          IOS_BUNDLE_ID: ${{ steps.version.outputs.bundle_id }}
+          IOS_TEAM_ID: ${{ vars.IOS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          ipa=$(ls build/ios/ipa/*.ipa | head -1)
+          d="$RUNNER_TEMP/ipa-check"; rm -rf "$d"; mkdir -p "$d"
+          unzip -q "$ipa" -d "$d"
+          app=$(ls -d "$d"/Payload/*.app)
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" == "$IOS_BUNDLE_ID" ]] || { echo "::error::IPA bundle id mismatch"; exit 1; }
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")" == "${{ steps.version.outputs.name }}" ]] || { echo "::error::IPA version mismatch"; exit 1; }
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")" == "${{ steps.version.outputs.number }}" ]] || { echo "::error::IPA build number mismatch"; exit 1; }
+          codesign --verify --deep --strict "$app"
+          sig=$(codesign -dvv "$app" 2>&1)
+          grep -q "Authority=Apple Distribution" <<<"$sig" || { echo "::error::IPA not signed with Apple Distribution"; exit 1; }
+          grep -q "TeamIdentifier=$IOS_TEAM_ID" <<<"$sig" || { echo "::error::IPA team mismatch"; exit 1; }
+          echo "IPA verified: $ipa"
+
+      - name: Upload IPA
+        if: env.MODE == 'signed'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-${{ env.FLAVOR }}-appstore-${{ steps.version.outputs.name }}+${{ steps.version.outputs.number }}
+          path: build/ios/ipa/*.ipa
+          retention-days: 14
+          if-no-files-found: error
+
+      # ── Cleanup (always) ─────────────────────────────────────────────────
+      - name: Cleanup signing material
+        if: always()
+        run: |
+          [[ -n "${IOS_KEYCHAIN:-}" ]] && security delete-keychain "$IOS_KEYCHAIN" 2>/dev/null || true
+          [[ -n "${IOS_PROFILE_PATH:-}" ]] && rm -f "$IOS_PROFILE_PATH" || true
+          [[ -n "${IOS_SIGN_DIR:-}" ]] && rm -rf "$IOS_SIGN_DIR" || true
+          rm -rf "$RUNNER_TEMP/ipa-check"

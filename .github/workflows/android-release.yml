@@ -1,0 +1,215 @@
+name: Android Build
+
+# Flavor + mode are derived from the trigger (see docs/ANDROID_CICD.md):
+#   push develop         -> dev   | release
+#   push uat             -> uat   | release
+#   push release-android -> prod  | release
+#   manual run           -> any flavor, validate or release
+# Modes
+#   validate : compile check, uploads nothing.
+#   release  : AAB + APK uploaded as artifacts. PROD must be signed with the release
+#              keystore (fails loudly otherwise). DEV/UAT use the keystore when its
+#              secrets exist, else the debug key (internal test builds only).
+
+on:
+  push:
+    branches: [develop, uat, release-android]
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: "Flavor to build (config from .env.<flavor>)"
+        type: choice
+        options: [dev, uat, prod]
+        default: dev
+      mode:
+        description: "validate = compile check, no artifact | release = AAB + APK artifacts"
+        type: choice
+        options: [validate, release]
+        default: validate
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}-${{ inputs.flavor }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: "3.44.2"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      flavor: ${{ steps.pick.outputs.flavor }}
+      mode: ${{ steps.pick.outputs.mode }}
+    steps:
+      - id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+          IN_FLAVOR: ${{ inputs.flavor }}
+          IN_MODE: ${{ inputs.mode }}
+        run: |
+          if [[ "$EVENT" == "push" ]]; then
+            case "$BRANCH" in
+              develop) flavor=dev ;;
+              uat) flavor=uat ;;
+              release-android) flavor=prod ;;
+              *) echo "::error::No flavor mapped to branch $BRANCH"; exit 1 ;;
+            esac
+            mode=release
+          else
+            flavor=$IN_FLAVOR; mode=$IN_MODE
+          fi
+          echo "flavor=$flavor" >> "$GITHUB_OUTPUT"; echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Flavor: $flavor | Mode: $mode" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: ${{ needs.prepare.outputs.flavor }}
+    env:
+      FLAVOR: ${{ needs.prepare.outputs.flavor }}
+      MODE: ${{ needs.prepare.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Read version and flavor config
+        id: version
+        run: |
+          full=$(sed -nE 's/^version:[[:space:]]*([^[:space:]#]+).*/\1/p' pubspec.yaml | head -1)
+          name=${full%%+*}; number=${full##*+}
+          if [[ -z "$full" || "$full" != *+* || -z "$name" || -z "$number" ]]; then
+            echo "::error::pubspec.yaml 'version:' must look like 1.2.3+45 (found '$full')"; exit 1
+          fi
+          [[ -f ".env.$FLAVOR" ]] || { echo "::error::Missing .env.$FLAVOR"; exit 1; }
+          app_id=$(sed -nE 's/^ANDROID_APPLICATION_ID=(.*)$/\1/p' ".env.$FLAVOR" | head -1)
+          [[ -n "$app_id" ]] || { echo "::error::ANDROID_APPLICATION_ID missing in .env.$FLAVOR"; exit 1; }
+          echo "name=$name" >> "$GITHUB_OUTPUT"; echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "app_id=$app_id" >> "$GITHUB_OUTPUT"
+          echo "Version: $name  Build: $number  Flavor: $FLAVOR  AppId: $app_id  Mode: $MODE"
+
+      - name: Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze and test
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Check signing credentials
+        id: creds
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=()
+          for n in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            [[ -n "${!n}" ]] || missing+=("secret:$n")
+          done
+          if (( ${#missing[@]} == 0 )); then
+            echo "ready=true" >> "$GITHUB_OUTPUT"; echo "All signing credentials present."; exit 0
+          fi
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Android signing credentials missing"
+            printf -- '- `%s`\n' "${missing[@]}"
+            echo; echo "See **Secrets** in docs/ANDROID_CICD.md."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$MODE" == "release" && "$FLAVOR" == "prod" ]]; then
+            echo "::error::PROD release cannot be built unsigned. Missing: ${missing[*]}"; exit 1
+          fi
+          echo "::notice::Missing: ${missing[*]}. $FLAVOR builds will use the debug key (not for store release)."
+
+      # ── Validate mode ────────────────────────────────────────────────────
+      - name: Build APK (validation only)
+        if: env.MODE == 'validate'
+        run: |
+          flutter build apk --release --flavor "$FLAVOR" --dart-define-from-file=".env.$FLAVOR" \
+            --build-name "${{ steps.version.outputs.name }}" --build-number "${{ steps.version.outputs.number }}"
+          {
+            echo "### Validation passed ($FLAVOR)"
+            echo "Compile check only. No artifact uploaded."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Release mode ─────────────────────────────────────────────────────
+      - name: Decode keystore
+        if: env.MODE == 'release' && steps.creds.outputs.ready == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/android-signing"; mkdir -p "$dir"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$dir/release.jks"
+          keytool -list -keystore "$dir/release.jks" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null \
+            || { echo "::error::Cannot open keystore/alias. Check ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS."; exit 1; }
+          echo "ANDROID_SIGN_DIR=$dir" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PATH=$dir/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build AAB and APK
+        if: env.MODE == 'release'
+        env:
+          ANDROID_REQUIRE_RELEASE_SIGNING: ${{ steps.creds.outputs.ready }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          args=(--release --flavor "$FLAVOR" --dart-define-from-file=".env.$FLAVOR" --build-name "${{ steps.version.outputs.name }}" --build-number "${{ steps.version.outputs.number }}")
+          flutter build appbundle "${args[@]}"
+          flutter build apk "${args[@]}"
+
+      - name: Verify artifacts
+        if: env.MODE == 'release'
+        env:
+          APP_ID: ${{ steps.version.outputs.app_id }}
+          SIGNED: ${{ steps.creds.outputs.ready }}
+        run: |
+          set -euo pipefail
+          aab=$(ls build/app/outputs/bundle/${FLAVOR}Release/*.aab | head -1)
+          apk=$(ls build/app/outputs/flutter-apk/app-${FLAVOR}-release.apk | head -1)
+          aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          pkg=$("$aapt2" dump badging "$apk" | sed -nE "s/^package: name='([^']+)'.*/\1/p")
+          [[ "$pkg" == "$APP_ID" ]] || { echo "::error::APK package '$pkg' != '$APP_ID' (.env.$FLAVOR)"; exit 1; }
+          if [[ "$SIGNED" == "true" ]]; then
+            jarsigner -verify "$aab" | grep -q "jar verified" || { echo "::error::AAB signature invalid"; exit 1; }
+            if keytool -printcert -jarfile "$apk" | grep -qi "CN=Android Debug"; then
+              echo "::error::APK is signed with the debug key"; exit 1
+            fi
+            echo "Verified: package=$pkg, release-signed."
+          else
+            echo "Verified: package=$pkg (debug-signed, internal use only)."
+          fi
+
+      - name: Upload AAB and APK
+        if: env.MODE == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ env.FLAVOR }}-${{ steps.version.outputs.name }}+${{ steps.version.outputs.number }}
+          path: |
+            build/app/outputs/bundle/${{ env.FLAVOR }}Release/*.aab
+            build/app/outputs/flutter-apk/app-${{ env.FLAVOR }}-release.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Cleanup signing material
+        if: always()
+        run: |
+          [[ -n "${ANDROID_SIGN_DIR:-}" ]] && rm -rf "$ANDROID_SIGN_DIR" || true
+          rm -f android/key.properties

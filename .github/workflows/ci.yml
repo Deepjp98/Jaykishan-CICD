@@ -1,0 +1,52 @@
+name: CI
+
+# Fast checks on every PR and on pushes to main/develop/uat. No secrets needed.
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop, uat]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.2"
+          channel: stable
+          cache: true
+
+      - name: Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: flutter test
+
+      - name: Flavor env files have identical keys
+        run: |
+          keys() { sed -nE 's/^([A-Z_]+)=.*/\1/p' "$1" | sort; }
+          for f in uat prod; do
+            diff <(keys .env.dev) <(keys ".env.$f") || { echo "::error::.env.$f keys differ from .env.dev"; exit 1; }
+          done
+          echo "Env files consistent."
+
+      - name: iOS flavor files are in sync with .env.* files
+        run: |
+          gem install xcodeproj --no-document
+          ruby tool/ios_setup_flavors.rb
+          git diff --exit-code -- ios \
+            || { echo "::error::ios/ is out of sync with .env.*. Run 'ruby tool/ios_setup_flavors.rb' and commit."; exit 1; }
