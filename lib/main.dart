@@ -33,7 +33,9 @@ class MyApp extends StatelessWidget {
         // tested with just a hot reload.
         colorScheme: .fromSeed(seedColor: Colors.deepPurple),
       ),
-      home: MyHomePage(title: '${AppConfig.appName} (${AppConfig.flavor.name})'),
+      home: MyHomePage(
+        title: '${AppConfig.appName} (${AppConfig.flavor.name})',
+      ),
     );
   }
 }
@@ -107,7 +109,11 @@ class _MyHomePageState extends State<MyHomePage> {
           // wireframe for each widget.
           mainAxisAlignment: .center,
           children: [
-            const Text('You have pushed the button this many times:'),
+            Container(
+              padding: EdgeInsets.all(20),
+              color: Colors.red,
+              child: const Text('You have pushed the button this many times:'),
+            ),
             Text(
               '$_counter',
               style: Theme.of(context).textTheme.headlineMedium,
