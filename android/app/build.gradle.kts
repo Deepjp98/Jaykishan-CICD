@@ -27,7 +27,15 @@ if (!hasReleaseSigning && System.getenv("ANDROID_REQUIRE_RELEASE_SIGNING") == "t
 // Flavor config comes from <project root>/.env.<flavor> (same files Dart reads via --dart-define-from-file).
 fun loadEnv(flavor: String): Map<String, String> {
     val f = rootProject.projectDir.parentFile.resolve(".env.$flavor")
-    if (!f.exists()) throw GradleException("Missing env file: ${f.path}")
+    // Only the flavor being built has its .env file in CI (see .github/actions/write-env);
+    // the others fall back to placeholders so Gradle can still configure all flavors.
+    if (!f.exists()) {
+        logger.warn("Env file missing: ${f.path} (flavor '$flavor' uses placeholder values)")
+        return mapOf(
+            "ANDROID_APPLICATION_ID" to "com.example.missing_env.$flavor",
+            "APP_NAME" to "Missing .env.$flavor",
+        )
+    }
     return f.readLines()
         .map { it.trim() }
         .filter { it.isNotEmpty() && !it.startsWith("#") && it.contains("=") }

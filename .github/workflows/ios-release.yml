@@ -79,6 +79,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/write-env
+        with:
+          flavor: ${{ env.FLAVOR }}
+          content: ${{ secrets.ENV_FILE }}
+
       - name: Select Xcode
         run: |
           sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"

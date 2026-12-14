@@ -7,6 +7,8 @@ class AppConfig {
 
   static const String _flavor = String.fromEnvironment('FLAVOR', defaultValue: 'dev');
   static const String appName = String.fromEnvironment('APP_NAME', defaultValue: 'Jaykishan DEV');
+  static const String androidApplicationId = String.fromEnvironment('ANDROID_APPLICATION_ID');
+  static const String iosBundleId = String.fromEnvironment('IOS_BUNDLE_ID');
   static const String baseUrl = String.fromEnvironment('BASE_URL');
   static const bool enableLogging = bool.fromEnvironment('ENABLE_LOGGING');
 

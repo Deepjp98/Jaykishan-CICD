@@ -9,7 +9,7 @@ All environment config lives in three env files at the project root, the single 
 | `.env.prod` | prod | `com.example.jaykishan_cicd` | `com.example.jaykishanCicd` |
 
 Keys: `FLAVOR`, `APP_NAME`, `ANDROID_APPLICATION_ID`, `IOS_BUNDLE_ID`, `BASE_URL`, `ENABLE_LOGGING`.
-These files are committed, so keep **non-secret values only**. Secrets go in CI secrets or `--dart-define`.
+These files are **git-ignored** (not in the repo). Keep a local copy of each, and store the same contents in GitHub as an **`ENV_FILE`** secret in the matching GitHub Environment (`dev`, `uat`, `prod`). The release workflows recreate `.env.<flavor>` from it (`.github/actions/write-env`). Ask a teammate for the files when cloning fresh.
 
 ## Run / build
 
@@ -33,5 +33,5 @@ Add the key to all three env files, then read it with `String.fromEnvironment('K
 Adding a new flavor means updating the list in `build.gradle.kts` and `tool/ios_setup_flavors.rb`.
 
 ## CI
-Branch → flavor: `develop` → dev, `uat` → uat, `release-android` / `release` → prod (Android / iOS). Manual runs can build any flavor. `ci.yml` runs analyze, tests and env/iOS-sync checks on every PR. Details: [ANDROID_CICD.md](ANDROID_CICD.md), [IOS_CICD.md](IOS_CICD.md).
-Bundle/application IDs come straight from `.env.<flavor>`; no repo variables are needed for them.
+Branch → flavor: `develop` → dev, `uat` → uat, `release-android` / `release` → prod (Android / iOS). Manual runs can build any flavor. `ci.yml` runs analyze and tests on every PR (no env files needed). After editing an `.env.*` file, run `ruby tool/ios_setup_flavors.rb` locally and commit; CI no longer checks the iOS sync. Details: [ANDROID_CICD.md](ANDROID_CICD.md), [IOS_CICD.md](IOS_CICD.md).
+Bundle/application IDs come straight from `.env.<flavor>`; the only extra setup is the `ENV_FILE` secret per environment.

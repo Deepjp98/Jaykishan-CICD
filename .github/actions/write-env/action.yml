@@ -1,0 +1,23 @@
+name: Write env file
+description: Recreate the git-ignored .env.<flavor> file from a GitHub (environment) secret.
+inputs:
+  flavor:
+    description: dev, uat or prod
+    required: true
+  content:
+    description: Contents of .env.<flavor> (pass secrets.ENV_FILE)
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        FLAVOR: ${{ inputs.flavor }}
+        ENV_CONTENT: ${{ inputs.content }}
+      run: |
+        set -euo pipefail
+        if [[ -z "$ENV_CONTENT" ]]; then
+          echo "::error::Secret ENV_FILE is missing or empty in the '$FLAVOR' environment (contents of .env.$FLAVOR)."; exit 1
+        fi
+        printf '%s\n' "$ENV_CONTENT" > ".env.$FLAVOR"
+        echo "Wrote .env.$FLAVOR"

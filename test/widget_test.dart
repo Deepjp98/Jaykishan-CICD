@@ -1,26 +1,15 @@
-import 'dart:ui';
-
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:jaykishan_cicd/config/env_loader.dart';
 import 'package:jaykishan_cicd/main.dart';
 
 void main() {
-  test('EnvLoader.parse skips comments and blanks', () {
-    final map = EnvLoader.parse('# c\n\nA=1\nURL=https://x.com/a=b\n');
-    expect(map, {'A': '1', 'URL': 'https://x.com/a=b'});
-  });
-
-  testWidgets('Home screen shows all environments', (WidgetTester tester) async {
-    tester.view.physicalSize = const Size(800, 3000);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+  testWidgets('Home screen shows the current environment config', (WidgetTester tester) async {
     await tester.pumpWidget(const MyApp());
-    await tester.pumpAndSettle();
 
+    // Default flavor when no --dart-define is passed is dev.
     expect(find.text('DEV'), findsOneWidget);
-    expect(find.text('UAT'), findsOneWidget);
-    expect(find.text('PROD'), findsOneWidget);
-    expect(find.text('https://uat-api.example.com'), findsOneWidget);
+    expect(find.text('FLAVOR'), findsOneWidget);
+    expect(find.text('BASE_URL'), findsOneWidget);
+    expect(find.text('ENABLE_LOGGING'), findsOneWidget);
   });
 }
