@@ -64,7 +64,3 @@ ios/Flutter/flutter_export_environment.sh
 # Env / secrets
 .env
 .env.*
-# Flavor configs are committed (non-secret values only)
-!.env.dev
-!.env.uat
-!.env.prod
