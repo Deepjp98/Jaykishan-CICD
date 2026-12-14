@@ -57,6 +57,12 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
+  # Env files are bundled so the home screen can display every environment.
+  assets:
+    - .env.dev
+    - .env.uat
+    - .env.prod
+
   # To add assets to your application, add an assets section, like this:
   # assets:
   #   - images/a_dot_burr.jpeg
